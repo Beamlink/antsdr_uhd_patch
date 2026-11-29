@@ -278,6 +278,8 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
     , _enable_user_regs(device_addr.has_key("enable_user_regs"))
     , _tx_fc_bytes_set(device_addr.has_key("tx_fc_bytes"))
     , _tx_fc_bytes(get_tx_fc_bytes(device_addr))
+    , _overflow_restart(device_addr.has_key("overflow_restart")
+                        and device_addr["overflow_restart"] != "0")
     , _time_source(UNKNOWN)
     , _tick_rate(0.0) // Forces a clock initialization at startup
 {
