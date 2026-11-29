@@ -417,7 +417,15 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
         // Create data transport
         ////////////////////////////////////////////////////////////////////
         udp_zero_copy::buff_params ignored_out_params;
+        // Pass the buffer-depth args (e.g. num_recv_frames=64, recv_buff_size) to the
+        // data transports; they were dropped. Frame sizes stay at the MTU default.
         device_addr_t fi_hints;
+        for (const char* key :
+            {"num_recv_frames", "num_send_frames", "recv_buff_size", "send_buff_size"}) {
+            if (device_addr.has_key(key)) {
+                fi_hints[key] = device_addr[key];
+            }
+        }
         _data_rx_transport = udp_zero_copy::make(
                 addr, BOOST_STRINGIZE(MICROPHASE_ANT_UDP_DATA_RX_PORT), default_buff_args,
                 ignored_out_params, fi_hints);
