@@ -283,6 +283,7 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
         _product_mp = E310;
         const std::string addr = device_addr["addr"];
         UHD_LOGGER_INFO("ANT") << "Detected Device: ANTSDR";
+        _diag = ant_diag::make_if_enabled(device_addr, addr);
 
         mboard_eeprom_t mb_eeprom;
         mb_eeprom["magic"] = "45568";
@@ -445,6 +446,11 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
                 addr, BOOST_STRINGIZE(MICROPHASE_ANT_UDP_DATA_TX1_PORT), default_buff_args,
                 ignored_out_params, fi_hints);
         while (_data_tx1_transport->get_recv_buff(0.0)) {
+        }
+        if (_diag) {
+            _diag->log_transport("data_rx", *_data_rx_transport, device_addr);
+            _diag->log_transport("data_tx", *_data_tx_transport, device_addr);
+            _diag->log_transport("data_tx1", *_data_tx1_transport, device_addr);
         }
 
         ////////////////////////////////////////////////////////////////////

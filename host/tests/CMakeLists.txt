@@ -102,6 +102,15 @@ foreach(test_source ${test_sources})
     UHD_INSTALL(TARGETS ${test_name} RUNTIME DESTINATION ${PKG_LIB_DIR}/tests COMPONENT tests)
 endforeach(test_source)
 
+# Beamlink ANT streaming diagnostics. ant_diag.cpp is compiled in directly
+# because libuhd does not export its symbols.
+if(ENABLE_ANT)
+    add_executable(bl_ant_diag_test bl_ant_diag_test.cpp
+        ${CMAKE_SOURCE_DIR}/lib/usrp/ant/ant_diag.cpp)
+    target_link_libraries(bl_ant_diag_test uhd uhd_test ${Boost_LIBRARIES})
+    UHD_ADD_TEST(bl_ant_diag_test bl_ant_diag_test)
+endif(ENABLE_ANT)
+
 #for benchmarks, build executable but do not register
 foreach(benchmark_source ${benchmark_sources})
     get_filename_component(benchmark_name ${benchmark_source} NAME_WE)

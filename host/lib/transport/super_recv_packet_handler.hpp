@@ -20,6 +20,7 @@
 #include <uhd/utils/tasks.hpp>
 #include <boost/dynamic_bitset.hpp>
 #include <boost/format.hpp>
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -38,6 +39,40 @@ UHD_INLINE uint32_t get_context_code(
 
 typedef std::function<void(void)> handle_overflow_type;
 static inline void handle_overflow_nop(void) {}
+
+/*!
+ * Diagnostic event emitted by the receive packet handler (Beamlink).
+ * Only produced when a diagnostic callback is installed with
+ * recv_packet_handler::set_diag_callback(); otherwise the fast path is unchanged.
+ */
+struct rx_diag_event_t
+{
+    enum kind_t {
+        SEQ_GAP, //!< VRT packet counter skipped: packets lost between FPGA and host
+        TIME_JUMP, //!< timestamp jumped with no counter gap: FPGA dropped samples
+        OVERFLOW_MSG, //!< radio sent an inline overflow message ("O")
+        TIMEOUT, //!< no packet within the recv() timeout
+        BAD_PACKET, //!< header failed to parse
+        ALIGNMENT, //!< multi-channel time alignment failed
+        HOST_STALL, //!< the application did not call recv() for too long
+        RECV_PERIOD //!< once per second: recv() timing summary
+    };
+    kind_t kind          = TIMEOUT;
+    size_t chan          = 0;
+    size_t expected_seq  = 0;
+    size_t got_seq       = 0;
+    size_t seq_mask      = 0;
+    bool has_time        = false;
+    uint64_t expected_tsf = 0; //!< ticks
+    uint64_t got_tsf      = 0; //!< ticks
+    double tick_rate      = 0.0;
+    double samp_rate      = 0.0;
+    size_t spp            = 0; //!< samples in the previous packet
+    uint64_t gap_us       = 0; //!< HOST_STALL: time outside recv(); RECV_PERIOD: max outside
+    uint64_t inside_us    = 0; //!< RECV_PERIOD: longest single recv() call
+    uint64_t calls        = 0; //!< RECV_PERIOD: recv() calls in the period
+};
+typedef std::function<void(const rx_diag_event_t&)> rx_diag_cb_type;
 
 /***********************************************************************
  * Super receive packet handler
@@ -188,6 +223,23 @@ public:
         _props.at(xport_chan).handle_overflow = handle_overflow;
     }
 
+    /*!
+     * Install a diagnostic callback (Beamlink). Called from the thread that
+     * calls recv(), so it must be cheap and must not block.
+     * \param cb callback, or an empty function to disable
+     * \param stall_threshold_us report HOST_STALL when the app stays out of
+     *        recv() longer than this
+     */
+    void set_diag_callback(const rx_diag_cb_type& cb, const uint64_t stall_threshold_us)
+    {
+        _diag_cb           = cb;
+        _diag_stall_thr_us = stall_threshold_us;
+        _diag_have_last_return = false;
+        for (auto& p : _props) {
+            p.diag_last_valid = false;
+        }
+    }
+
     //! Set the scale factor used in float conversion
     void set_scale_factor(const double scale_factor)
     {
@@ -223,6 +275,57 @@ public:
      * Dispatch into combinations of single packet receive calls.
      ******************************************************************/
     UHD_INLINE size_t recv(const uhd::rx_streamer::buffs_type& buffs,
+        const size_t nsamps_per_buff,
+        uhd::rx_metadata_t& metadata,
+        const double timeout,
+        const bool one_packet)
+    {
+        if (not _diag_cb) {
+            return _recv(buffs, nsamps_per_buff, metadata, timeout, one_packet);
+        }
+        // Diagnostic path: time how long the application was away from recv()
+        // (a stalled caller lets the radio's RX FIFO and the socket overflow)
+        // and how long each recv() call blocked.
+        typedef std::chrono::steady_clock clk;
+        const clk::time_point t_in = clk::now();
+        if (_diag_have_last_return) {
+            const uint64_t outside_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                t_in - _diag_last_return).count();
+            _diag_max_outside_us = std::max(_diag_max_outside_us, outside_us);
+            if (outside_us > _diag_stall_thr_us) {
+                rx_diag_event_t ev;
+                ev.kind   = rx_diag_event_t::HOST_STALL;
+                ev.gap_us = outside_us;
+                ev.samp_rate = _samp_rate;
+                _diag_cb(ev);
+            }
+        } else {
+            _diag_period_start = t_in;
+        }
+        const size_t n = _recv(buffs, nsamps_per_buff, metadata, timeout, one_packet);
+        const clk::time_point t_out = clk::now();
+        _diag_max_inside_us = std::max<uint64_t>(_diag_max_inside_us,
+            std::chrono::duration_cast<std::chrono::microseconds>(t_out - t_in).count());
+        _diag_calls++;
+        _diag_last_return      = t_out;
+        _diag_have_last_return = true;
+        if (t_out - _diag_period_start >= std::chrono::seconds(1)) {
+            rx_diag_event_t ev;
+            ev.kind      = rx_diag_event_t::RECV_PERIOD;
+            ev.gap_us    = _diag_max_outside_us;
+            ev.inside_us = _diag_max_inside_us;
+            ev.calls     = _diag_calls;
+            _diag_cb(ev);
+            _diag_period_start   = t_out;
+            _diag_max_outside_us = 0;
+            _diag_max_inside_us  = 0;
+            _diag_calls          = 0;
+        }
+        return n;
+    }
+
+private:
+    UHD_INLINE size_t _recv(const uhd::rx_streamer::buffs_type& buffs,
         const size_t nsamps_per_buff,
         uhd::rx_metadata_t& metadata,
         const double timeout,
@@ -296,8 +399,91 @@ private:
         handle_flowctrl_type handle_flowctrl;
         handle_flowctrl_ack_type handle_flowctrl_ack;
         size_t fc_update_window;
+        // diagnostics: last data packet seen on this channel
+        bool diag_last_valid  = false;
+        uint64_t diag_last_tsf = 0;
+        size_t diag_last_nsamps = 0;
     };
     std::vector<xport_chan_props_type> _props;
+
+    // diagnostics (Beamlink)
+    rx_diag_cb_type _diag_cb;
+    uint64_t _diag_stall_thr_us = 5000;
+    bool _diag_have_last_return = false;
+    std::chrono::steady_clock::time_point _diag_last_return;
+    std::chrono::steady_clock::time_point _diag_period_start;
+    uint64_t _diag_max_outside_us = 0;
+    uint64_t _diag_max_inside_us  = 0;
+    uint64_t _diag_calls          = 0;
+
+    UHD_INLINE void _diag_emit(rx_diag_event_t& ev, const size_t index)
+    {
+        ev.chan      = index;
+        ev.tick_rate = _tick_rate;
+        ev.samp_rate = _samp_rate;
+        _diag_cb(ev);
+    }
+
+    /*!
+     * Check a data packet's counter and timestamp against the previous packet
+     * on the same channel. Call before packet_count is updated.
+     *
+     * - counter gap               -> SEQ_GAP (packets lost on the link or in the
+     *                                host socket; got_tsf-expected_tsf says how
+     *                                many samples went missing)
+     * - no counter gap, time jump -> TIME_JUMP (radio dropped samples before
+     *                                packetising them, i.e. FPGA RX overflow)
+     */
+    UHD_INLINE void _diag_check_data_packet(
+        const size_t index, const vrt::if_packet_info_t& ifpi, const size_t seq_mask)
+    {
+        xport_chan_props_type& p = _props[index];
+        const size_t expected_seq = p.packet_count;
+        const size_t nsamps =
+            _bytes_per_otw_item
+                ? ifpi.num_payload_words32 * sizeof(uint32_t) / _bytes_per_otw_item
+                : 0;
+        const bool seq_gap = (expected_seq != ifpi.packet_count);
+        uint64_t expected_tsf = 0;
+        bool time_jump        = false;
+        if (p.diag_last_valid and ifpi.has_tsf and _samp_rate > 0.0) {
+            const double ticks_per_samp = _tick_rate / _samp_rate;
+            expected_tsf = p.diag_last_tsf
+                           + uint64_t(double(p.diag_last_nsamps) * ticks_per_samp + 0.5);
+            time_jump = (ifpi.tsf != expected_tsf);
+        }
+        if (seq_gap or time_jump) {
+            rx_diag_event_t ev;
+            ev.kind         = seq_gap ? rx_diag_event_t::SEQ_GAP : rx_diag_event_t::TIME_JUMP;
+            ev.expected_seq = expected_seq;
+            ev.got_seq      = ifpi.packet_count;
+            ev.seq_mask     = seq_mask;
+            ev.has_time     = p.diag_last_valid and ifpi.has_tsf;
+            ev.expected_tsf = expected_tsf;
+            ev.got_tsf      = ifpi.tsf;
+            ev.spp          = p.diag_last_nsamps;
+            _diag_emit(ev, index);
+        }
+        if (ifpi.has_tsf) {
+            p.diag_last_valid  = true;
+            p.diag_last_tsf    = ifpi.tsf;
+            p.diag_last_nsamps = nsamps;
+        }
+    }
+
+    UHD_INLINE void _diag_simple(const rx_diag_event_t::kind_t kind,
+        const size_t index,
+        const bool has_time = false,
+        const uint64_t tsf  = 0)
+    {
+        if (not _diag_cb)
+            return;
+        rx_diag_event_t ev;
+        ev.kind     = kind;
+        ev.has_time = has_time;
+        ev.got_tsf  = tsf;
+        _diag_emit(ev, index);
+    }
     size_t _num_outputs;
     size_t _bytes_per_otw_item; // used in conversion
     size_t _bytes_per_cpu_item; // used in conversion
@@ -464,6 +650,9 @@ private:
 #ifndef SRPH_DONT_CHECK_SEQUENCE
         const size_t seq_mask =
             (info.ifpi.link_type == vrt::if_packet_info_t::LINK_TYPE_NONE) ? 0xf : 0xfff;
+        if (_diag_cb) {
+            _diag_check_data_packet(index, info.ifpi, seq_mask);
+        }
         const size_t expected_packet_count = _props[index].packet_count;
         _props[index].packet_count         = (info.ifpi.packet_count + 1) & seq_mask;
         if (expected_packet_count != info.ifpi.packet_count) {
@@ -476,6 +665,10 @@ private:
                 _props[index].handle_flowctrl(info.ifpi.packet_count);
             }
             return PACKET_SEQUENCE_ERROR;
+        }
+#else
+        if (_diag_cb) {
+            _diag_check_data_packet(index, info.ifpi, 0);
         }
 #endif
 
@@ -605,6 +798,7 @@ private:
                            % e.what();
                 std::swap(curr_info, next_info); // save progress from curr -> next
                 curr_info.metadata.error_code = rx_metadata_t::ERROR_CODE_BAD_PACKET;
+                _diag_simple(rx_diag_event_t::BAD_PACKET, index);
                 return;
             }
 
@@ -649,6 +843,10 @@ private:
                         _props[index].handle_overflow();
                         curr_info.metadata = metadata;
                         UHD_LOG_FASTPATH("O");
+                        _diag_simple(rx_diag_event_t::OVERFLOW_MSG,
+                            index,
+                            next_info[index].ifpi.has_tsf,
+                            next_info[index].time);
                     }
                     next_info[index].buff.reset(); // No data, so release the buffer
                     next_info[index].copy_buff = nullptr;
@@ -661,6 +859,7 @@ private:
                         _props[index].handle_flowctrl(next_info[index].ifpi.packet_count);
                     }
                     curr_info.metadata.error_code = rx_metadata_t::ERROR_CODE_TIMEOUT;
+                    _diag_simple(rx_diag_event_t::TIMEOUT, index);
                     return;
 
                 case PACKET_SEQUENCE_ERROR:
@@ -690,6 +889,7 @@ private:
                     << std::endl;
                 std::swap(curr_info, next_info); // save progress from curr -> next
                 curr_info.metadata.error_code = rx_metadata_t::ERROR_CODE_ALIGNMENT;
+                _diag_simple(rx_diag_event_t::ALIGNMENT, index);
                 _props[index].handle_overflow();
                 return;
             }
