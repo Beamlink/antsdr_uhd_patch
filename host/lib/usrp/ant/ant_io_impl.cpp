@@ -12,6 +12,7 @@
 #include "uhd/utils/math.hpp"
 #include "uhdlib/usrp/common/async_packet_handler.hpp"
 #include "uhdlib/usrp/common/validate_subdev_spec.hpp"
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <set>
@@ -593,9 +594,16 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
         perif.duc->setup(args);
         if(_product_mp == E310) {
             // flow control setup
-            size_t fc_window = _get_tx_flow_control_window(bpp, BUFF_SIZE);
-            // In packets
-            perif.deframer->configure_flow_control(0/* cycs off */, 30);
+            // In packets. Under ~57 KB in flight the radio's TX data stays in its
+            // block-RAM FIFOs and never enters the DDR deep FIFO.
+            size_t fc_window = _get_tx_flow_control_window(bpp, size_t(_tx_fc_bytes));
+            // The radio acks every pkts_per_ack packets; keep that well inside the window
+            // or the host waits for an ack that never comes.
+            const size_t pkts_per_ack =
+                std::max<size_t>(1, std::min<size_t>(30, fc_window / 4));
+            perif.deframer->configure_flow_control(0/* cycs off */, pkts_per_ack);
+            UHD_LOGGER_INFO("ANT") << "TX flow control: " << fc_window
+                                   << " packets in flight, ack every " << pkts_per_ack;
             boost::shared_ptr<tx_fc_cache_t> fc_cache(new tx_fc_cache_t());
             fc_cache->stream_channel = stream_i;
             fc_cache->device_channel = chan;

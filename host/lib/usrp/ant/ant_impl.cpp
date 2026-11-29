@@ -263,6 +263,7 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
     , // Some safe value
     _revision(0)
     , _enable_user_regs(device_addr.has_key("enable_user_regs"))
+    , _tx_fc_bytes(device_addr.cast<double>("tx_fc_bytes", BUFF_SIZE))
     , _time_source(UNKNOWN)
     , _tick_rate(0.0) // Forces a clock initialization at startup
 {
