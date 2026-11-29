@@ -12,6 +12,7 @@
 #include "uhd/utils/math.hpp"
 #include "uhdlib/usrp/common/async_packet_handler.hpp"
 #include "uhdlib/usrp/common/validate_subdev_spec.hpp"
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <set>
@@ -543,9 +544,6 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
 
     std::shared_ptr<sph::send_packet_streamer> my_streamer;
     for (size_t stream_i = 0; stream_i < args.channels.size(); stream_i++) {
-        /* microphase */
-        const size_t chan = args.channels[stream_i];
-
         const size_t radio_index =
             _tree->access<std::vector<size_t>>("/mboards/0/tx_chan_dsp_mapping")
                 .get()
@@ -593,19 +591,36 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
         perif.duc->setup(args);
         if(_product_mp == E310) {
             // flow control setup
-            size_t fc_window = _get_tx_flow_control_window(bpp, BUFF_SIZE);
-            // In packets
-            perif.deframer->configure_flow_control(0/* cycs off */, 30);
+            // In packets. Under ~57 KB in flight the radio's TX data stays in its
+            // block-RAM FIFOs and never enters the DDR deep FIFO.
+            size_t fc_window = _get_tx_flow_control_window(bpp, size_t(_tx_fc_bytes));
+            // _get_tx_buff_with_flowctrl counts packets in flight with 12-bit sequence
+            // numbers; a window of 0xFFF or more never blocks, so the cap would do nothing.
+            if (_tx_fc_bytes_set and fc_window > 0xFFE) {
+                throw uhd::value_error(str(
+                    boost::format("tx_fc_bytes=%u is %u packets of %u bytes; the most "
+                                  "the flow control can count is %u packets")
+                    % size_t(_tx_fc_bytes) % fc_window % bpp % 0xFFE));
+            }
+            // The radio acks every pkts_per_ack packets; keep that well inside the window
+            // or the host waits for an ack that never comes.
+            const size_t pkts_per_ack =
+                std::max<size_t>(1, std::min<size_t>(30, fc_window / 4));
+            perif.deframer->configure_flow_control(0/* cycs off */, pkts_per_ack);
+            UHD_LOGGER_INFO("ANT") << "TX flow control: " << fc_window
+                                   << " packets in flight, ack every " << pkts_per_ack;
             boost::shared_ptr<tx_fc_cache_t> fc_cache(new tx_fc_cache_t());
             fc_cache->stream_channel = stream_i;
-            fc_cache->device_channel = chan;
+            fc_cache->device_channel = radio_index;
             fc_cache->async_queue = _async_task_data->async_md;
             fc_cache->old_async_queue = _async_task_data->async_md;
 
             tick_rate_retriever_t get_tick_rate_fn =
                     boost::bind(&ant_impl::get_tick_rate, this);
 
-            if(chan == 0){
+            // The TX transport and its acks belong to the radio, not the stream channel
+            // (upstream 92a78575e).
+            if(radio_index == 0){
                 task::sptr task =
                         task::make(boost::bind(&ant_impl::_handle_tx_async_msgs,
                                                fc_cache,
@@ -620,7 +635,7 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
                                                                  fc_window,
                                                                  boost::placeholders::_1));
             }
-            else if(chan == 1){
+            else {
                 task::sptr task =
                         task::make(boost::bind(&ant_impl::_handle_tx_async_msgs,
                                                fc_cache,
@@ -681,7 +696,14 @@ void ant_impl::_handle_tx_async_msgs(boost::shared_ptr<tx_fc_cache_t> fc_cache,
     try {
         b200_if_hdr_unpack_le(packet_buff, if_packet_info);
     } catch (const std::exception& ex) {
+        // Carrying on parsed an uninitialized header and queued a garbage ack
+        // sequence number, corrupting the TX flow-control window.
         UHD_LOGGER_ERROR("ANT") << "Error parsing ctrl packet: " << ex.what();
+        return;
+    }
+    if (if_packet_info.num_payload_words32 < 2) {
+        UHD_LOGGER_ERROR("ANT") << "Short TX flow-control packet";
+        return;
     }
     async_metadata_t metadata;
     load_metadata_from_buff(endian_conv,
@@ -693,7 +715,12 @@ void ant_impl::_handle_tx_async_msgs(boost::shared_ptr<tx_fc_cache_t> fc_cache,
 
     const size_t seq = metadata.user_payload[0];
     fc_cache->seq_queue.push_with_pop_on_full(seq);
-    standard_async_msg_prints(metadata);
+    // Pass the radio's TX errors (underflow, sequence error, late) to the app; plain
+    // acks carry event code 0.
+    if (metadata.event_code != 0) {
+        fc_cache->async_queue->push_with_pop_on_full(metadata);
+        standard_async_msg_prints(metadata);
+    }
 }
 
 uhd::transport::managed_send_buffer::sptr ant_impl::_get_tx_buff_with_flowctrl(uhd::task::sptr,

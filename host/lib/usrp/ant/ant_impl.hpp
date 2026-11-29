@@ -154,6 +154,9 @@ private:
     //! This flag is true if the FPGA has custom (user) registers and access to
     // those needs to be enabled from software.
     const bool _enable_user_regs;
+    //! tx_fc_bytes: TX bytes the host may have in flight to the radio (default BUFF_SIZE).
+    const bool _tx_fc_bytes_set;
+    const double _tx_fc_bytes;
 
     // controllers
     radio_ctrl_core_3000::sptr _local_ctrl;

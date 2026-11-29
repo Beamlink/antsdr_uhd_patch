@@ -43,6 +43,19 @@ using namespace uhd::transport;
 
 namespace {
 constexpr int64_t REENUMERATION_TIMEOUT_MS = 3000;
+
+// tx_fc_bytes, checked before it becomes a size_t: 1 byte up to the radio's buffer.
+double get_tx_fc_bytes(const uhd::device_addr_t& device_addr)
+{
+    if (not device_addr.has_key("tx_fc_bytes"))
+        return BUFF_SIZE;
+    const double bytes = device_addr.cast<double>("tx_fc_bytes", BUFF_SIZE);
+    if (not std::isfinite(bytes) or bytes < 1.0 or bytes > BUFF_SIZE) {
+        throw uhd::value_error(str(boost::format("tx_fc_bytes=%s: must be 1 to %u bytes")
+                                   % device_addr["tx_fc_bytes"] % size_t(BUFF_SIZE)));
+    }
+    return bytes;
+}
 }
 
 
@@ -263,6 +276,8 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
     , // Some safe value
     _revision(0)
     , _enable_user_regs(device_addr.has_key("enable_user_regs"))
+    , _tx_fc_bytes_set(device_addr.has_key("tx_fc_bytes"))
+    , _tx_fc_bytes(get_tx_fc_bytes(device_addr))
     , _time_source(UNKNOWN)
     , _tick_rate(0.0) // Forces a clock initialization at startup
 {
