@@ -157,6 +157,10 @@ private:
     //! tx_fc_bytes: TX bytes the host may have in flight to the radio (default BUFF_SIZE).
     const bool _tx_fc_bytes_set;
     const double _tx_fc_bytes;
+    //! overflow_restart=1: after an RX overflow, stop, drain (bounded) and restart the
+    // stream instead of the default drain-only handling.
+    const bool _overflow_restart;
+    size_t _overflow_count = 0;
 
     // controllers
     radio_ctrl_core_3000::sptr _local_ctrl;
@@ -240,6 +244,7 @@ private:
      */
     void setup_radio(const size_t radio_index);
     void handle_overflow(const size_t radio_index);
+    void _recover_from_overflow(const size_t radio_index);
 
     struct gpio_state
     {

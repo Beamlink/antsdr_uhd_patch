@@ -13,6 +13,7 @@
 #include "uhdlib/usrp/common/async_packet_handler.hpp"
 #include "uhdlib/usrp/common/validate_subdev_spec.hpp"
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <set>
@@ -487,6 +488,10 @@ rx_streamer::sptr ant_impl::get_rx_stream(const uhd::stream_args_t& args_)
 
 void ant_impl::handle_overflow(const size_t radio_index)
 {
+    if (_overflow_restart) {
+        _recover_from_overflow(radio_index);
+        return;
+    }
     std::shared_ptr<sph::recv_packet_streamer> my_streamer =
         std::dynamic_pointer_cast<sph::recv_packet_streamer>(
             _radio_perifs[radio_index].rx_streamer.lock());
@@ -521,6 +526,44 @@ void ant_impl::handle_overflow(const size_t radio_index)
         //        command. This will avoid an issue that gets the b210 in a bad state.
 //         _radio_perifs[radio_index].framer->handle_overflow();
     }
+}
+
+// Stop the stream, drain what is in flight, then restart it at a set time, as upstream
+// UHD's B200 MIMO path does. The drain is time-bounded: the default handling waits for a
+// 1 ms gap, which never comes if the radio keeps streaming (a packet every 25-50 us).
+void ant_impl::_recover_from_overflow(const size_t radio_index)
+{
+    std::shared_ptr<sph::recv_packet_streamer> my_streamer =
+        std::dynamic_pointer_cast<sph::recv_packet_streamer>(
+            _radio_perifs[radio_index].rx_streamer.lock());
+    if (not my_streamer)
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    const bool continuous = _radio_perifs[radio_index].framer->in_continuous_streaming_mode();
+    my_streamer->issue_stream_cmd(stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
+    _demux->realloc_sid(ANT_RX_DATA0_SID);
+    _demux->realloc_sid(ANT_RX_DATA1_SID);
+    const auto deadline = start + std::chrono::milliseconds(50);
+    size_t drained = 0;
+    while (std::chrono::steady_clock::now() < deadline
+           and _data_rx_transport->get_recv_buff(0.001)) {
+        drained++;
+    }
+    const bool drain_timed_out = std::chrono::steady_clock::now() >= deadline;
+    if (continuous) {
+        stream_cmd_t stream_cmd(stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
+        stream_cmd.stream_now = false;
+        stream_cmd.time_spec =
+            _radio_perifs[radio_index].time64->get_time_now() + time_spec_t(0.01);
+        my_streamer->issue_stream_cmd(stream_cmd);
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    UHD_LOGGER_WARNING("ANT")
+        << "RX overflow #" << ++_overflow_count << " on radio " << radio_index
+        << ": drained " << drained << " packets in " << ms << " ms"
+        << (drain_timed_out ? " (drain hit 50 ms: radio kept streaming after stop)" : "")
+        << (continuous ? "; stream restarts in 10 ms" : "; not in continuous mode, no restart");
 }
 
 /***********************************************************************
