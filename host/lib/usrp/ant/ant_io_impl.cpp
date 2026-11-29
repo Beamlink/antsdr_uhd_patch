@@ -594,6 +594,14 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
             // In packets. Under ~57 KB in flight the radio's TX data stays in its
             // block-RAM FIFOs and never enters the DDR deep FIFO.
             size_t fc_window = _get_tx_flow_control_window(bpp, size_t(_tx_fc_bytes));
+            // _get_tx_buff_with_flowctrl counts packets in flight with 12-bit sequence
+            // numbers; a window of 0xFFF or more never blocks, so the cap would do nothing.
+            if (_tx_fc_bytes_set and fc_window > 0xFFE) {
+                throw uhd::value_error(str(
+                    boost::format("tx_fc_bytes=%u is %u packets of %u bytes; the most "
+                                  "the flow control can count is %u packets")
+                    % size_t(_tx_fc_bytes) % fc_window % bpp % 0xFFE));
+            }
             // The radio acks every pkts_per_ack packets; keep that well inside the window
             // or the host waits for an ack that never comes.
             const size_t pkts_per_ack =

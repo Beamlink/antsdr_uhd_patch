@@ -155,6 +155,7 @@ private:
     // those needs to be enabled from software.
     const bool _enable_user_regs;
     //! tx_fc_bytes: TX bytes the host may have in flight to the radio (default BUFF_SIZE).
+    const bool _tx_fc_bytes_set;
     const double _tx_fc_bytes;
 
     // controllers
