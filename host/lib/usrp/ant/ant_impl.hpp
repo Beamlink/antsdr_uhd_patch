@@ -43,6 +43,7 @@
 #include "uhd/transport/udp_simple.hpp"
 #include "uhd/transport/udp_zero_copy.hpp"
 #include "uhd/transport/vrt_if_packet.hpp"
+#include "ant_diag.hpp"
 
 /* microphase */
 /*
@@ -188,6 +189,9 @@ private:
         ant_uart::sptr gpsdo_uart;
     };
     std::shared_ptr<AsyncTaskData> _async_task_data;
+
+    // Beamlink streaming diagnostics (null unless bl_diag=1 / BL_UHD_DIAG=1)
+    uhd::usrp::ant_diag::sptr _diag;
     boost::optional<uhd::msg_task::msg_type_t> handle_async_task(
         uhd::transport::zero_copy_if::sptr, std::shared_ptr<AsyncTaskData>);
 
@@ -358,6 +362,7 @@ private:
         uhd::transport::bounded_buffer<size_t> seq_queue;
         std::shared_ptr<async_md_type> async_queue;
         std::shared_ptr<async_md_type> old_async_queue;
+        uhd::usrp::ant_diag::sptr diag; // may be null
     };
 
     //rx connect

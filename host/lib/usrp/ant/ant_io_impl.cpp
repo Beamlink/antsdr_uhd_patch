@@ -11,6 +11,7 @@
 #include "ant_regs.hpp"
 #include "uhd/utils/math.hpp"
 #include "uhdlib/usrp/common/async_packet_handler.hpp"
+#include <chrono>
 #include "uhdlib/usrp/common/validate_subdev_spec.hpp"
 #include <functional>
 #include <memory>
@@ -377,6 +378,9 @@ boost::optional<uhd::msg_task::msg_type_t> ant_impl::handle_async_task(
                 i);
             data->async_md->push_with_pop_on_full(metadata);
             standard_async_msg_prints(metadata);
+            if (_diag) {
+                _diag->on_tx_async(metadata, _tick_rate, -1, "ctrl");
+            }
             break;
         }
 
@@ -471,6 +475,15 @@ rx_streamer::sptr ant_impl::get_rx_stream(const uhd::stream_args_t& args_)
                 perif.framer,
                 std::placeholders::_1));
         perif.rx_streamer = my_streamer; // store weak pointer
+        if (_diag) {
+            ant_diag::sptr diag = _diag;
+            my_streamer->set_diag_callback(
+                [diag](const sph::rx_diag_event_t& ev) { diag->on_rx_event(ev); },
+                diag->stall_threshold_us());
+            _diag->note(str(boost::format("RX_STREAM chan=%u radio=%u otw=%s cpu=%s spp=%u")
+                            % stream_i % radio_index % args.otw_format % args.cpu_format
+                            % spp));
+        }
 
         // sets all tick and samp rates on this streamer
         this->update_tick_rate(this->get_tick_rate());
@@ -601,6 +614,12 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
             fc_cache->device_channel = chan;
             fc_cache->async_queue = _async_task_data->async_md;
             fc_cache->old_async_queue = _async_task_data->async_md;
+            fc_cache->diag = _diag;
+            if (_diag) {
+                _diag->note(str(boost::format("TX_STREAM chan=%u radio=%u otw=%s cpu=%s spp=%u fc_window_pkts=%u")
+                                % stream_i % radio_index % args.otw_format % args.cpu_format
+                                % spp % fc_window));
+            }
 
             tick_rate_retriever_t get_tick_rate_fn =
                     boost::bind(&ant_impl::get_tick_rate, this);
@@ -694,6 +713,10 @@ void ant_impl::_handle_tx_async_msgs(boost::shared_ptr<tx_fc_cache_t> fc_cache,
     const size_t seq = metadata.user_payload[0];
     fc_cache->seq_queue.push_with_pop_on_full(seq);
     standard_async_msg_prints(metadata);
+    if (fc_cache->diag) {
+        fc_cache->diag->on_tx_async(
+            metadata, get_tick_rate(), (long long)fc_cache->last_seq_out, "data_tx");
+    }
 }
 
 uhd::transport::managed_send_buffer::sptr ant_impl::_get_tx_buff_with_flowctrl(uhd::task::sptr,
@@ -701,15 +724,36 @@ uhd::transport::managed_send_buffer::sptr ant_impl::_get_tx_buff_with_flowctrl(u
                                                                                uhd::transport::zero_copy_if::sptr xport,
                                                                                size_t fc_pkt_window,
                                                                                const double timeout) {
+    std::chrono::steady_clock::time_point wait_start;
+    bool waited = false;
     while (true) {
         const size_t delta = (fc_cache->last_seq_out & 0xFFF)
                              - (fc_cache->last_seq_ack & 0xFFF);
         if ((delta & 0xFFF) <= fc_pkt_window)
             break;
+        if (fc_cache->diag and not waited) {
+            waited     = true;
+            wait_start = std::chrono::steady_clock::now();
+        }
         const bool ok =
                 fc_cache->seq_queue.pop_with_timed_wait(fc_cache->last_seq_ack, timeout);
-        if (not ok)
+        if (not ok) {
+            if (fc_cache->diag) {
+                const uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - wait_start).count();
+                fc_cache->diag->on_tx_fc_wait(us, fc_cache->last_seq_out,
+                    fc_cache->last_seq_ack, fc_pkt_window, true);
+            }
             return uhd::transport::managed_send_buffer::sptr(); // timeout waiting for flow control
+        }
+    }
+    if (waited) {
+        const uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - wait_start).count();
+        if (us > fc_cache->diag->fc_wait_threshold_us()) {
+            fc_cache->diag->on_tx_fc_wait(us, fc_cache->last_seq_out,
+                fc_cache->last_seq_ack, fc_pkt_window, false);
+        }
     }
 
     managed_send_buffer::sptr buff = xport->get_send_buff(timeout);
