@@ -124,7 +124,12 @@ module deep_fifo_to_radio(
                                 ((pkt_sid == R0_DATA_SID) || (pkt_sid == R1_DATA_SID)) ;
 
   
-    assign pkt_is_data_packet = pkt_is_data_eob_packet | pkt_is_data_samp_packet | pkt_is_data_fc_packet;           
+    assign pkt_is_data_packet = pkt_is_data_eob_packet | pkt_is_data_samp_packet | pkt_is_data_fc_packet;
+    // tlast doesn't cross the deep fifo, so framing comes from the header's length. A word taken
+    // as a header with length 0 made pkt_len-1 unreachable and the packet never ended.
+    localparam MAX_PKT_BYTES = 16'd9000;
+    wire header_ok = h2c_fifo_post_tvalid & pkt_is_data_packet &
+                     (pkt_length_in_bytes >= 16'd8) & (pkt_length_in_bytes <= MAX_PKT_BYTES);           
    
 
     assign sending_data_packet = tx_tready & tx_tvalid;
@@ -144,7 +149,7 @@ module deep_fifo_to_radio(
 
                 CHECK_HEAD : begin
                     // the packet is data packet and this packet is send to radio core
-                    if (pkt_is_data_packet == 1'b1 ) begin
+                    if (header_ok == 1'b1 ) begin
                         state <= DATA_PKT;
                     end
                 end
@@ -175,7 +180,7 @@ module deep_fifo_to_radio(
         if (rst==1'b1) begin
             pkt_len <= 'd0;
         end
-        else if (state == CHECK_HEAD &&  pkt_is_data_packet) begin
+        else if (state == CHECK_HEAD &&  header_ok) begin
             pkt_len <= h2c_fifo_post_tdata[47:35] + (|h2c_fifo_post_tdata[34:32]);
         end
     end
@@ -183,7 +188,7 @@ module deep_fifo_to_radio(
     //----------------h2c_fifo_post_tready------------------
     always @(*) begin
         case(state)
-            CHECK_HEAD: h2c_fifo_post_tready = pkt_is_data_packet ? 1'b0 : 1'b1;
+            CHECK_HEAD: h2c_fifo_post_tready = header_ok ? 1'b0 : 1'b1;
             DATA_PKT : h2c_fifo_post_tready = tx_tready ;
             default  : h2c_fifo_post_tready = 1'b0;
         endcase

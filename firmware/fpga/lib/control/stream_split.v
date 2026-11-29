@@ -106,8 +106,9 @@ module stream_split#(
                     // the 49204 port is for rx data stream, no meaning in this module ,just skip these data
                     16'd49204 :
                         dm_state <= DM_2;
+                    // drop packets for any other port; waiting here stopped all host->radio traffic
                     default :
-                        dm_state <= DM_IDLE;
+                        dm_state <= DM_2;
                 endcase // case (i_tdata[1:0])
 
             DM_0, DM_1, DM_2 :

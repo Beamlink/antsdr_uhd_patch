@@ -41,6 +41,10 @@
 // Date          By            Revision    Change Description
 //---------------------------------------------------------------------
 // 2022-10-09     Chaochen Wei  1.0         Original
+// 2026-11-29     Beamlink      1.1         Fix TX stream corruption: start a DDR write burst
+//                                          only with a whole burst queued, count a burst as
+//                                          stored on its write response, and leave DDR mode
+//                                          only when no AXI transfer is in flight.
 // 
 // 
 // --------------------------------------------------------------------------------
@@ -225,6 +229,11 @@
 	localparam addr_width = log2_ram_size_addr;		// maximum fifo addr width
 	localparam ptr_width = log2_ram_size_addr + 1;	// maximum fifo ptr width
 	localparam burst_in_bytes = C_M_AXI_BURST_LEN * C_M_AXI_DATA_WIDTH/8; //axi burst in bytes
+	// A write burst reads C_M_AXI_BURST_LEN words from the pre fifo with no empty check, so it
+	// may only start once that many are queued. fifo_pre_threshold (128) is below the burst
+	// length the block design sets (256), which let a burst run the pre fifo dry and write
+	// stale words to DDR, and from there into the TX stream.
+	localparam wr_start_level = (fifo_pre_threshold > C_M_AXI_BURST_LEN) ? fifo_pre_threshold : C_M_AXI_BURST_LEN;
 
 	// C_TRANSACTIONS_NUM is the width of the index counter for 
 	// number of write or read transaction.
@@ -252,6 +261,10 @@
 	reg  						bypass_mode			;
 
 	reg [ptr_width-1 : 0] 		wr_ram_ptr			;
+	reg [ptr_width-1 : 0] 		wr_done_ptr			;// advanced on each write response: data is in DDR
+	wire[addr_width-1: 0]		wr_done_addr 		;
+	wire   						wr_done_overflow	;
+	wire  						axi_idle			;
 	wire[addr_width-1: 0]		wr_ram_addr 		;
 	wire   						wr_ram_overflow		;
 	reg [ptr_width-1 : 0] 		rd_ram_ptr			;
@@ -280,9 +293,6 @@
 	wire   						n_fifo_post_wr_en 	;// post fifo write enable in none-bypass mode
 	wire [C_M_AXI_DATA_WIDTH-1 : 0]  	n_fifo_post_din		;// post fifo write data in none-bypass mode
 
-	reg  						axi_rlast_dly 		;
-	wire  						axi_rlast_pos_pls 	;
-	wire  						axi_rlast_neg_pls 	;
 	// I/O Connections assignments
 
 	//I/O Connections. Write Address (AW)
@@ -308,7 +318,9 @@
 	assign M_AXI_WSTRB	= {(C_M_AXI_DATA_WIDTH/8){1'b1}};
 	assign M_AXI_WLAST	= axi_wlast;
 	assign M_AXI_WUSER	= 'b0;
-	assign M_AXI_WVALID	= axi_wvalid;
+	// Never reads an empty pre fifo. Can't drop WVALID before its handshake: only WVALID & WREADY
+	// drains the pre fifo.
+	assign M_AXI_WVALID	= axi_wvalid & (~fifo_pre_empty);
 	//Write Response (B)
 	assign M_AXI_BREADY	= axi_bready;
 	//Read Address (AR)
@@ -345,28 +357,22 @@
 		if (M_AXI_ARESETN==1'b0) begin
 			bypass_mode <= 1'b1;
 		end
-		// pre fifo is above threshold and the deep_fifo is now totally empty
-		else if ((fifo_pre_rd_count < fifo_pre_threshold) && (deep_fifo_empty == 1'b1) && (axi_rlast_neg_pls == 1'b1)) begin
+		// Back to bypass once DDR holds nothing and no burst is in flight. Leaving while a write
+		// burst ran (the old exit only waited for an RLAST edge) wrote stale words to DDR, and the
+		// next DDR episode played them into the TX stream.
+		else if ((bypass_mode == 1'b0) && (fifo_pre_rd_count < wr_start_level) && (deep_fifo_empty == 1'b1) && (axi_idle == 1'b1)) begin
 			bypass_mode <= 1'b1;
 		end
-		// pre fifo is under the threshold
-		else if (fifo_pre_rd_count >= fifo_pre_threshold) begin
+		else if (fifo_pre_rd_count >= wr_start_level) begin
 			bypass_mode <=  1'b0;
 		end
 	end
 
-	//----------------axi_rlast_dly------------------
-	always @(posedge M_AXI_ACLK ) begin
-		if (M_AXI_ARESETN==1'b0) begin
-			axi_rlast_dly <= 1'b1;
-		end
-		else  begin
-			axi_rlast_dly <=  M_AXI_RLAST;
-		end
-	end
+	// no AXI burst started, running or awaiting its write response
+	assign axi_idle = (wr_burst_start == 1'b0) && (axi_wr_work_on == 1'b0) && (axi_awvalid == 1'b0) && (axi_wvalid == 1'b0)
+					&& (wr_done_ptr == wr_ram_ptr)
+					&& (rd_burst_start == 1'b0) && (axi_rd_work_on == 1'b0) && (axi_arvalid == 1'b0) && (axi_rready == 1'b0);
 
-	assign axi_rlast_pos_pls = (~axi_rlast_dly) & M_AXI_RLAST;
-	assign axi_rlast_neg_pls = axi_rlast_dly & (~M_AXI_RLAST);
 	//====================================================
 	// bypass mode
 	//====================================================
@@ -409,7 +415,7 @@
 		end
 		else if (bypass_mode == 1'b0) begin
 			// in non-bypss mode, the deep fifo is not full, the axi bus is not working and  the pre fifo has enough data for bust
-			if ((fifo_pre_rd_count >= fifo_pre_threshold) && (deep_fifo_full == 1'b0) && (axi_wr_work_on == 1'b0)) begin
+			if ((fifo_pre_rd_count >= wr_start_level) && (deep_fifo_full == 1'b0) && (axi_wr_work_on == 1'b0)) begin
 				wr_burst_start <= 1'b1;
 			end
 			else begin
@@ -467,7 +473,7 @@
 	end
 
 	// read data from pre fifo in bypass mode
-	assign n_fifo_pre_rd_en = axi_wvalid & M_AXI_WREADY;
+	assign n_fifo_pre_rd_en = M_AXI_WVALID & M_AXI_WREADY;
 	assign axi_wdata = fifo_pre_dout;
 	assign axi_wlast = end_cnt_wr_burst;
 
@@ -484,7 +490,7 @@
 		end
 	end
 	
-	assign add_cnt_wr_burst = axi_wvalid & M_AXI_WREADY;
+	assign add_cnt_wr_burst = M_AXI_WVALID & M_AXI_WREADY;
 	assign end_cnt_wr_burst = add_cnt_wr_burst && (cnt_wr_burst == (C_M_AXI_BURST_LEN - 1'b1));
 
 
@@ -582,6 +588,18 @@
 		end
 	end
 
+	//----------------wr_done_ptr------------------
+	// A burst counts as stored only on its write response. Advancing on WLAST let a read of that
+	// burst reach DDR before the write did, returning the data last stored at that address.
+	always @(posedge M_AXI_ACLK ) begin
+		if (M_AXI_ARESETN==1'b0) begin
+			wr_done_ptr <= 'd0;
+		end
+		else if ((M_AXI_BVALID == 1'b1) && (axi_bready == 1'b1)) begin
+			wr_done_ptr <= wr_done_ptr + burst_in_bytes;
+		end
+	end
+
 	//----------------rd_ram_ptr------------------
 	always @(posedge M_AXI_ACLK ) begin
 		if (M_AXI_ARESETN==1'b0) begin
@@ -595,10 +613,11 @@
 	//----------------wr/rd_ram_overflow------------------
 	assign {wr_ram_overflow, wr_ram_addr} = wr_ram_ptr;
 	assign {rd_ram_overflow, rd_ram_addr} = rd_ram_ptr;
+	assign {wr_done_overflow, wr_done_addr} = wr_done_ptr;
 
 	always @(*) begin
-		// The read pointer catches up with the write pointer, the deep fifo is empty
-		if((wr_ram_overflow == rd_ram_overflow) && (wr_ram_addr <= rd_ram_addr))begin
+		// The read pointer catches up with the stored-data pointer, the deep fifo is empty
+		if((wr_done_overflow == rd_ram_overflow) && (wr_done_addr <= rd_ram_addr))begin
 			deep_fifo_empty = 1'b1;
 		end
 		else begin

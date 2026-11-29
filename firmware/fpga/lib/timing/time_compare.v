@@ -13,6 +13,10 @@
 //
 
 module time_compare
+  #(
+   // A trigger more than 2^TOO_EARLY_BITS ticks ahead (over 4 s at 61.44 MS/s) is too_early.
+   parameter TOO_EARLY_BITS = 28
+  )
   (
    input clk,
    input reset,
@@ -49,6 +53,9 @@ module time_compare
     assign now = time_now == trigger_time;
     assign late = time_now > trigger_time;
     assign early = ~now & ~late;
-    assign too_early = 0; //not implemented
+    // A garbled timestamp is almost always far in the future; new_tx_control waited on one
+    // forever, with no flow-control acks, until the radio was power-cycled.
+    wire [63:0] ticks_ahead = trigger_time - time_now;
+    assign too_early = early & (|ticks_ahead[63:TOO_EARLY_BITS]);
 
 endmodule // time_compare
