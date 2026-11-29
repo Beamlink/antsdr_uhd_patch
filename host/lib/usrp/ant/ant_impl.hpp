@@ -36,6 +36,7 @@
 #include "uhdlib/usrp/cores/user_settings_core_3000.hpp"
 #include "uhdlib/usrp/common/pwr_cal_mgr.hpp"
 #include <boost/assign.hpp>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -160,7 +161,8 @@ private:
     //! overflow_restart=1: after an RX overflow, stop, drain (bounded) and restart the
     // stream instead of the default drain-only handling.
     const bool _overflow_restart;
-    size_t _overflow_count = 0;
+    //! Atomic: each radio's streamer may call handle_overflow from its own recv() thread.
+    std::atomic<size_t> _overflow_count{0};
 
     // controllers
     radio_ctrl_core_3000::sptr _local_ctrl;

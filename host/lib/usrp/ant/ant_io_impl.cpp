@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <vector>
 
 using namespace uhd;
 using namespace uhd::usrp;
@@ -541,20 +542,41 @@ void ant_impl::_recover_from_overflow(const size_t radio_index)
     const auto start = std::chrono::steady_clock::now();
     const bool continuous = _radio_perifs[radio_index].framer->in_continuous_streaming_mode();
     my_streamer->issue_stream_cmd(stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
-    _demux->realloc_sid(ANT_RX_DATA0_SID);
-    _demux->realloc_sid(ANT_RX_DATA1_SID);
-    const auto deadline = start + std::chrono::milliseconds(50);
-    size_t drained = 0;
-    while (std::chrono::steady_clock::now() < deadline
-           and _data_rx_transport->get_recv_buff(0.001)) {
-        drained++;
+
+    // Drain through the demuxer, only this streamer's SIDs: reading the shared transport
+    // directly races the demuxer and drops the other radio's packets (upstream 92a78575e).
+    std::vector<uint32_t> sids;
+    if (my_streamer->get_num_channels() == 2) {
+        sids = {ANT_RX_DATA0_SID, ANT_RX_DATA1_SID};
+    } else {
+        sids = {radio_index == 0 ? ANT_RX_DATA0_SID : ANT_RX_DATA1_SID};
     }
-    const bool drain_timed_out = std::chrono::steady_clock::now() >= deadline;
+    // The budget starts after the stop command, so a slow stop doesn't use it up.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    size_t drained = 0;
+    bool deadline_reached = false;
+    for (const uint32_t sid : sids) {
+        while (not deadline_reached) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                deadline_reached = true;
+                break;
+            }
+            if (not _demux->get_recv_buff(sid, 0.001))
+                break; // a 1 ms gap: this SID is drained
+            drained++;
+        }
+    }
+    for (const uint32_t sid : sids) {
+        _demux->realloc_sid(sid); // drop anything still queued for it
+    }
+
     if (continuous) {
+        // 50 ms ahead, as upstream: a start time that has passed when the command
+        // arrives is rejected as late and the stream never restarts.
         stream_cmd_t stream_cmd(stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
         stream_cmd.stream_now = false;
         stream_cmd.time_spec =
-            _radio_perifs[radio_index].time64->get_time_now() + time_spec_t(0.01);
+            _radio_perifs[radio_index].time64->get_time_now() + time_spec_t(0.05);
         my_streamer->issue_stream_cmd(stream_cmd);
     }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -562,8 +584,8 @@ void ant_impl::_recover_from_overflow(const size_t radio_index)
     UHD_LOGGER_WARNING("ANT")
         << "RX overflow #" << ++_overflow_count << " on radio " << radio_index
         << ": drained " << drained << " packets in " << ms << " ms"
-        << (drain_timed_out ? " (drain hit 50 ms: radio kept streaming after stop)" : "")
-        << (continuous ? "; stream restarts in 10 ms" : "; not in continuous mode, no restart");
+        << (deadline_reached ? " (drain reached its 50 ms limit)" : "")
+        << (continuous ? "; stream restarts in 50 ms" : "; not in continuous mode, no restart");
 }
 
 /***********************************************************************
