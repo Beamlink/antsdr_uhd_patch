@@ -122,7 +122,7 @@ module new_tx_control
               end
             else
               state <= ST_SAMP0;
-          else if(late)
+          else if(late | too_early)
             begin
               state <= ST_ERROR;
               ack_or_error <= 1'b1;
