@@ -132,6 +132,9 @@ module tb_hang_fixes;
 		check(tx_last_word == 64'hCCCC, "C: framing is on the real packet boundary");
 
 		$display("%0s errors=%0d", errors == 0 ? "PASS" : "FAIL", errors);
+		// $fatal makes xsim exit non-zero, so the launcher's status reflects the result
+		if (errors != 0)
+			$fatal(1, "%0d check(s) failed", errors);
 		$finish;
 	end
 endmodule

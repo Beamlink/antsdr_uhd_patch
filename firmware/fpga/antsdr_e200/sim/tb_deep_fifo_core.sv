@@ -187,6 +187,11 @@ module tb_deep_fifo_core;
 		for (t = 0; t < 20_000_000 && expect_out <= N_WORDS && errors < 1000; t = t + 1) @(posedge clk);
 		$display("seed=%0d words_out=%0d errors=%0d ddr_mode_cycles=%0d %s", seed, expect_out - 1, errors,
 			ddr_cycles, (errors == 0 && expect_out > N_WORDS) ? "PASS" : "FAIL");
+		// $fatal makes xsim exit non-zero, so the launcher's status reflects the result
+		if (errors != 0)
+			$fatal(1, "seed=%0d: %0d stream errors", seed, errors);
+		if (expect_out <= N_WORDS)
+			$fatal(1, "seed=%0d: timed out after %0d of %0d words", seed, expect_out - 1, N_WORDS);
 		$finish;
 	end
 endmodule
