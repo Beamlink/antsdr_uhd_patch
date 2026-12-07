@@ -11,11 +11,13 @@
 #include "ant_regs.hpp"
 #include "uhd/utils/math.hpp"
 #include "uhdlib/usrp/common/async_packet_handler.hpp"
-#include <chrono>
 #include "uhdlib/usrp/common/validate_subdev_spec.hpp"
+#include <algorithm>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <set>
+#include <vector>
 
 using namespace uhd;
 using namespace uhd::usrp;
@@ -499,6 +501,10 @@ rx_streamer::sptr ant_impl::get_rx_stream(const uhd::stream_args_t& args_)
 
 void ant_impl::handle_overflow(const size_t radio_index)
 {
+    if (_overflow_restart) {
+        _recover_from_overflow(radio_index);
+        return;
+    }
     std::shared_ptr<sph::recv_packet_streamer> my_streamer =
         std::dynamic_pointer_cast<sph::recv_packet_streamer>(
             _radio_perifs[radio_index].rx_streamer.lock());
@@ -535,6 +541,65 @@ void ant_impl::handle_overflow(const size_t radio_index)
     }
 }
 
+// Stop the stream, drain what is in flight, then restart it at a set time, as upstream
+// UHD's B200 MIMO path does. The drain is time-bounded: the default handling waits for a
+// 1 ms gap, which never comes if the radio keeps streaming (a packet every 25-50 us).
+void ant_impl::_recover_from_overflow(const size_t radio_index)
+{
+    std::shared_ptr<sph::recv_packet_streamer> my_streamer =
+        std::dynamic_pointer_cast<sph::recv_packet_streamer>(
+            _radio_perifs[radio_index].rx_streamer.lock());
+    if (not my_streamer)
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    const bool continuous = _radio_perifs[radio_index].framer->in_continuous_streaming_mode();
+    my_streamer->issue_stream_cmd(stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
+
+    // Drain through the demuxer, only this streamer's SIDs: reading the shared transport
+    // directly races the demuxer and drops the other radio's packets (upstream 92a78575e).
+    std::vector<uint32_t> sids;
+    if (my_streamer->get_num_channels() == 2) {
+        sids = {ANT_RX_DATA0_SID, ANT_RX_DATA1_SID};
+    } else {
+        sids = {radio_index == 0 ? ANT_RX_DATA0_SID : ANT_RX_DATA1_SID};
+    }
+    // The budget starts after the stop command, so a slow stop doesn't use it up.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    size_t drained = 0;
+    bool deadline_reached = false;
+    for (const uint32_t sid : sids) {
+        while (not deadline_reached) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                deadline_reached = true;
+                break;
+            }
+            if (not _demux->get_recv_buff(sid, 0.001))
+                break; // a 1 ms gap: this SID is drained
+            drained++;
+        }
+    }
+    for (const uint32_t sid : sids) {
+        _demux->realloc_sid(sid); // drop anything still queued for it
+    }
+
+    if (continuous) {
+        // 50 ms ahead, as upstream: a start time that has passed when the command
+        // arrives is rejected as late and the stream never restarts.
+        stream_cmd_t stream_cmd(stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
+        stream_cmd.stream_now = false;
+        stream_cmd.time_spec =
+            _radio_perifs[radio_index].time64->get_time_now() + time_spec_t(0.05);
+        my_streamer->issue_stream_cmd(stream_cmd);
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    UHD_LOGGER_WARNING("ANT")
+        << "RX overflow #" << ++_overflow_count << " on radio " << radio_index
+        << ": drained " << drained << " packets in " << ms << " ms"
+        << (deadline_reached ? " (drain reached its 50 ms limit)" : "")
+        << (continuous ? "; stream restarts in 50 ms" : "; not in continuous mode, no restart");
+}
+
 /***********************************************************************
  * Transmit streamer
  **********************************************************************/
@@ -556,9 +621,6 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
 
     std::shared_ptr<sph::send_packet_streamer> my_streamer;
     for (size_t stream_i = 0; stream_i < args.channels.size(); stream_i++) {
-        /* microphase */
-        const size_t chan = args.channels[stream_i];
-
         const size_t radio_index =
             _tree->access<std::vector<size_t>>("/mboards/0/tx_chan_dsp_mapping")
                 .get()
@@ -606,12 +668,27 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
         perif.duc->setup(args);
         if(_product_mp == E310) {
             // flow control setup
-            size_t fc_window = _get_tx_flow_control_window(bpp, BUFF_SIZE);
-            // In packets
-            perif.deframer->configure_flow_control(0/* cycs off */, 30);
+            // In packets. Under ~57 KB in flight the radio's TX data stays in its
+            // block-RAM FIFOs and never enters the DDR deep FIFO.
+            size_t fc_window = _get_tx_flow_control_window(bpp, size_t(_tx_fc_bytes));
+            // _get_tx_buff_with_flowctrl counts packets in flight with 12-bit sequence
+            // numbers; a window of 0xFFF or more never blocks, so the cap would do nothing.
+            if (_tx_fc_bytes_set and fc_window > 0xFFE) {
+                throw uhd::value_error(str(
+                    boost::format("tx_fc_bytes=%u is %u packets of %u bytes; the most "
+                                  "the flow control can count is %u packets")
+                    % size_t(_tx_fc_bytes) % fc_window % bpp % 0xFFE));
+            }
+            // The radio acks every pkts_per_ack packets; keep that well inside the window
+            // or the host waits for an ack that never comes.
+            const size_t pkts_per_ack =
+                std::max<size_t>(1, std::min<size_t>(30, fc_window / 4));
+            perif.deframer->configure_flow_control(0/* cycs off */, pkts_per_ack);
+            UHD_LOGGER_INFO("ANT") << "TX flow control: " << fc_window
+                                   << " packets in flight, ack every " << pkts_per_ack;
             boost::shared_ptr<tx_fc_cache_t> fc_cache(new tx_fc_cache_t());
             fc_cache->stream_channel = stream_i;
-            fc_cache->device_channel = chan;
+            fc_cache->device_channel = radio_index;
             fc_cache->async_queue = _async_task_data->async_md;
             fc_cache->old_async_queue = _async_task_data->async_md;
             fc_cache->diag = _diag;
@@ -624,7 +701,9 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
             tick_rate_retriever_t get_tick_rate_fn =
                     boost::bind(&ant_impl::get_tick_rate, this);
 
-            if(chan == 0){
+            // The TX transport and its acks belong to the radio, not the stream channel
+            // (upstream 92a78575e).
+            if(radio_index == 0){
                 task::sptr task =
                         task::make(boost::bind(&ant_impl::_handle_tx_async_msgs,
                                                fc_cache,
@@ -639,7 +718,7 @@ tx_streamer::sptr ant_impl::get_tx_stream(const uhd::stream_args_t& args_)
                                                                  fc_window,
                                                                  boost::placeholders::_1));
             }
-            else if(chan == 1){
+            else {
                 task::sptr task =
                         task::make(boost::bind(&ant_impl::_handle_tx_async_msgs,
                                                fc_cache,
@@ -700,7 +779,14 @@ void ant_impl::_handle_tx_async_msgs(boost::shared_ptr<tx_fc_cache_t> fc_cache,
     try {
         b200_if_hdr_unpack_le(packet_buff, if_packet_info);
     } catch (const std::exception& ex) {
+        // Carrying on parsed an uninitialized header and queued a garbage ack
+        // sequence number, corrupting the TX flow-control window.
         UHD_LOGGER_ERROR("ANT") << "Error parsing ctrl packet: " << ex.what();
+        return;
+    }
+    if (if_packet_info.num_payload_words32 < 2) {
+        UHD_LOGGER_ERROR("ANT") << "Short TX flow-control packet";
+        return;
     }
     async_metadata_t metadata;
     load_metadata_from_buff(endian_conv,
@@ -712,10 +798,17 @@ void ant_impl::_handle_tx_async_msgs(boost::shared_ptr<tx_fc_cache_t> fc_cache,
 
     const size_t seq = metadata.user_payload[0];
     fc_cache->seq_queue.push_with_pop_on_full(seq);
-    standard_async_msg_prints(metadata);
+    // Pass the radio's TX errors (underflow, sequence error, late) to the app; plain
+    // acks carry event code 0.
+    if (metadata.event_code != 0) {
+        fc_cache->async_queue->push_with_pop_on_full(metadata);
+        standard_async_msg_prints(metadata);
+    }
     if (fc_cache->diag) {
-        fc_cache->diag->on_tx_async(
-            metadata, get_tick_rate(), (long long)fc_cache->last_seq_out, "data_tx");
+        fc_cache->diag->on_tx_async(metadata,
+            get_tick_rate(),
+            (long long)fc_cache->last_seq_out,
+            "data_tx");
     }
 }
 

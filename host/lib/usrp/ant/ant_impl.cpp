@@ -43,6 +43,19 @@ using namespace uhd::transport;
 
 namespace {
 constexpr int64_t REENUMERATION_TIMEOUT_MS = 3000;
+
+// tx_fc_bytes, checked before it becomes a size_t: 1 byte up to the radio's buffer.
+double get_tx_fc_bytes(const uhd::device_addr_t& device_addr)
+{
+    if (not device_addr.has_key("tx_fc_bytes"))
+        return BUFF_SIZE;
+    const double bytes = device_addr.cast<double>("tx_fc_bytes", BUFF_SIZE);
+    if (not std::isfinite(bytes) or bytes < 1.0 or bytes > BUFF_SIZE) {
+        throw uhd::value_error(str(boost::format("tx_fc_bytes=%s: must be 1 to %u bytes")
+                                   % device_addr["tx_fc_bytes"] % size_t(BUFF_SIZE)));
+    }
+    return bytes;
+}
 }
 
 
@@ -263,6 +276,10 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
     , // Some safe value
     _revision(0)
     , _enable_user_regs(device_addr.has_key("enable_user_regs"))
+    , _tx_fc_bytes_set(device_addr.has_key("tx_fc_bytes"))
+    , _tx_fc_bytes(get_tx_fc_bytes(device_addr))
+    , _overflow_restart(device_addr.has_key("overflow_restart")
+                        and device_addr["overflow_restart"] != "0")
     , _time_source(UNKNOWN)
     , _tick_rate(0.0) // Forces a clock initialization at startup
 {
@@ -418,7 +435,15 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
         // Create data transport
         ////////////////////////////////////////////////////////////////////
         udp_zero_copy::buff_params ignored_out_params;
+        // Pass the buffer-depth args (e.g. num_recv_frames=64, recv_buff_size) to the
+        // data transports; they were dropped. Frame sizes stay at the MTU default.
         device_addr_t fi_hints;
+        for (const char* key :
+            {"num_recv_frames", "num_send_frames", "recv_buff_size", "send_buff_size"}) {
+            if (device_addr.has_key(key)) {
+                fi_hints[key] = device_addr[key];
+            }
+        }
         _data_rx_transport = udp_zero_copy::make(
                 addr, BOOST_STRINGIZE(MICROPHASE_ANT_UDP_DATA_RX_PORT), default_buff_args,
                 ignored_out_params, fi_hints);

@@ -36,6 +36,7 @@
 #include "uhdlib/usrp/cores/user_settings_core_3000.hpp"
 #include "uhdlib/usrp/common/pwr_cal_mgr.hpp"
 #include <boost/assign.hpp>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -155,6 +156,14 @@ private:
     //! This flag is true if the FPGA has custom (user) registers and access to
     // those needs to be enabled from software.
     const bool _enable_user_regs;
+    //! tx_fc_bytes: TX bytes the host may have in flight to the radio (default BUFF_SIZE).
+    const bool _tx_fc_bytes_set;
+    const double _tx_fc_bytes;
+    //! overflow_restart=1: after an RX overflow, stop, drain (bounded) and restart the
+    // stream instead of the default drain-only handling.
+    const bool _overflow_restart;
+    //! Atomic: each radio's streamer may call handle_overflow from its own recv() thread.
+    std::atomic<size_t> _overflow_count{0};
 
     // controllers
     radio_ctrl_core_3000::sptr _local_ctrl;
@@ -241,6 +250,7 @@ private:
      */
     void setup_radio(const size_t radio_index);
     void handle_overflow(const size_t radio_index);
+    void _recover_from_overflow(const size_t radio_index);
 
     struct gpio_state
     {
