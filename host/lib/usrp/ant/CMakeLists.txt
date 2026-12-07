@@ -19,6 +19,7 @@ if(ENABLE_ANT)
             ${CMAKE_CURRENT_SOURCE_DIR}/ant_io_impl.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/ant_uart.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/ant_cores.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/ant_diag.cpp
 #            ${CMAKE_CURRENT_SOURCE_DIR}/ant_mb_eeprom.cpp
     )
 endif(ENABLE_ANT)
