@@ -376,6 +376,7 @@ ant_impl::ant_impl(const uhd::device_addr_t &device_addr)
         ////////////////////////////////////////////////////////////////////
         _async_task_data.reset(new AsyncTaskData());
         _async_task_data->async_md.reset(new async_md_type(1000 /*messages deep*/));
+        _async_task_data->diag = _diag;
         if (_gpsdo_capable) {
             _async_task_data->gpsdo_uart =
                     ant_uart::make(_ctrl_transport, ANT_TX_GPS_UART_SID);

@@ -10,8 +10,13 @@
 #include "../lib/transport/super_recv_packet_handler.hpp"
 #include "../lib/usrp/ant/ant_diag.hpp"
 #include <arpa/inet.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <boost/test/unit_test.hpp>
 #include <complex>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 using namespace uhd::transport;
@@ -123,6 +128,34 @@ BOOST_AUTO_TEST_CASE(test_diag_time_jump_without_seq_gap)
     BOOST_CHECK_EQUAL(f.events[0].got_tsf - f.events[0].expected_tsf, 500u * 4);
 }
 
+BOOST_AUTO_TEST_CASE(test_diag_pause_between_bursts_is_not_a_time_jump)
+{
+    fixture f;
+    f.push();
+    f.ifpi.eob = true; // end of the first burst
+    f.push();
+    f.ifpi.eob = false;
+    f.ifpi.tsf += 100000 * 4; // idle, then a second burst; counter keeps going
+    f.push();
+    f.push();
+    f.drain(4);
+    BOOST_CHECK(f.events.empty());
+}
+
+BOOST_AUTO_TEST_CASE(test_diag_stream_cmd_resets_time_baseline)
+{
+    fixture f;
+    f.push();
+    f.push();
+    f.drain(2);
+    f.handler.issue_stream_cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
+    f.ifpi.tsf += 100000 * 4; // the new stream starts later
+    f.push();
+    f.push();
+    f.drain(2);
+    BOOST_CHECK(f.events.empty());
+}
+
 BOOST_AUTO_TEST_CASE(test_diag_timeout_event)
 {
     fixture f;
@@ -163,4 +196,31 @@ BOOST_AUTO_TEST_CASE(test_parse_proc_net_udp_filters_by_radio)
     BOOST_CHECK_EQUAL(socks, 2);
     BOOST_CHECK_EQUAL(drops, 15);
     BOOST_CHECK_EQUAL(rxq, 0x2000);
+}
+
+BOOST_AUTO_TEST_CASE(test_diag_writer_thread_writes_queued_lines)
+{
+    char path[] = "/tmp/bl_diag_test_XXXXXX";
+    const int fd = mkstemp(path);
+    BOOST_REQUIRE(fd >= 0);
+    close(fd);
+    {
+        uhd::device_addr_t args;
+        args["bl_diag"]      = "1";
+        args["bl_diag_file"] = path;
+        auto diag = uhd::usrp::ant_diag::make_if_enabled(args, "127.0.0.1");
+        BOOST_REQUIRE(diag);
+        for (int i = 0; i < 10; i++)
+            diag->note("LINE " + std::to_string(i));
+    } // the destructor stops the writer and flushes what is left
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string text = ss.str();
+    std::remove(path);
+    BOOST_CHECK(text.find(" BLDIAG START radio=127.0.0.1") != std::string::npos);
+    for (int i = 0; i < 10; i++)
+        BOOST_CHECK(text.find(" BLDIAG LINE " + std::to_string(i) + "\n") != std::string::npos);
+    BOOST_CHECK(text.find(" BLDIAG STOP\n") != std::string::npos);
+    BOOST_CHECK(text.find(" BLDIAG LINE 9") < text.find(" BLDIAG STOP"));
 }

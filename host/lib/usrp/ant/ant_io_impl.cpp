@@ -380,8 +380,9 @@ boost::optional<uhd::msg_task::msg_type_t> ant_impl::handle_async_task(
                 i);
             data->async_md->push_with_pop_on_full(metadata);
             standard_async_msg_prints(metadata);
-            if (_diag) {
-                _diag->on_tx_async(metadata, _tick_rate, -1, "ctrl");
+            // From data, not _diag: this task can outlive ant_impl's members.
+            if (data->diag) {
+                data->diag->on_tx_async(metadata, _tick_rate, -1, "ctrl");
             }
             break;
         }
@@ -807,7 +808,7 @@ void ant_impl::_handle_tx_async_msgs(boost::shared_ptr<tx_fc_cache_t> fc_cache,
     if (fc_cache->diag) {
         fc_cache->diag->on_tx_async(metadata,
             get_tick_rate(),
-            (long long)fc_cache->last_seq_out,
+            (long long)fc_cache->last_seq_out.load(std::memory_order_relaxed),
             "data_tx");
     }
 }
@@ -820,7 +821,7 @@ uhd::transport::managed_send_buffer::sptr ant_impl::_get_tx_buff_with_flowctrl(u
     std::chrono::steady_clock::time_point wait_start;
     bool waited = false;
     while (true) {
-        const size_t delta = (fc_cache->last_seq_out & 0xFFF)
+        const size_t delta = (fc_cache->last_seq_out.load(std::memory_order_relaxed) & 0xFFF)
                              - (fc_cache->last_seq_ack & 0xFFF);
         if ((delta & 0xFFF) <= fc_pkt_window)
             break;
@@ -834,7 +835,7 @@ uhd::transport::managed_send_buffer::sptr ant_impl::_get_tx_buff_with_flowctrl(u
             if (fc_cache->diag) {
                 const uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - wait_start).count();
-                fc_cache->diag->on_tx_fc_wait(us, fc_cache->last_seq_out,
+                fc_cache->diag->on_tx_fc_wait(us, fc_cache->last_seq_out.load(std::memory_order_relaxed),
                     fc_cache->last_seq_ack, fc_pkt_window, true);
             }
             return uhd::transport::managed_send_buffer::sptr(); // timeout waiting for flow control
@@ -844,13 +845,13 @@ uhd::transport::managed_send_buffer::sptr ant_impl::_get_tx_buff_with_flowctrl(u
         const uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - wait_start).count();
         if (us > fc_cache->diag->fc_wait_threshold_us()) {
-            fc_cache->diag->on_tx_fc_wait(us, fc_cache->last_seq_out,
+            fc_cache->diag->on_tx_fc_wait(us, fc_cache->last_seq_out.load(std::memory_order_relaxed),
                 fc_cache->last_seq_ack, fc_pkt_window, false);
         }
     }
 
     managed_send_buffer::sptr buff = xport->get_send_buff(timeout);
     if (buff)
-        fc_cache->last_seq_out++; // update seq, this will actually be a send
+        fc_cache->last_seq_out.fetch_add(1, std::memory_order_relaxed); // update seq, this will actually be a send
     return buff;
 }

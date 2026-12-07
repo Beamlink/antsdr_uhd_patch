@@ -145,19 +145,22 @@ ant_diag::ant_diag(const device_addr_t& args, const std::string& radio_addr)
        << " fc_wait_us=" << _fc_wait_us << " pid=" << ::getpid();
     _emit(ss.str(), false);
 
-    _thread = std::thread(&ant_diag::_stats_loop, this);
+    _thread = std::thread(&ant_diag::_writer_loop, this);
 }
 
 ant_diag::~ant_diag()
 {
     {
-        std::lock_guard<std::mutex> lk(_stop_mutex);
+        std::lock_guard<std::mutex> lk(_q_mutex);
         _stop = true;
     }
-    _stop_cv.notify_all();
+    _q_cv.notify_all();
     if (_thread.joinable())
         _thread.join();
-    _emit("STOP", false);
+    // The writer has exited: write anything queued after its last pass.
+    for (const auto& l : _queue)
+        _write(l.first, l.second);
+    _write(_now_str(), "STOP");
     if (_file)
         std::fclose(_file);
 }
@@ -214,7 +217,7 @@ std::string ant_diag::_now_str()
 
 bool ant_diag::_take_token()
 {
-    // caller holds _out_mutex
+    // caller holds _q_mutex
     const auto now = std::chrono::steady_clock::now();
     const double dt = std::chrono::duration<double>(now - _token_time).count();
     _token_time = now;
@@ -227,17 +230,32 @@ bool ant_diag::_take_token()
 
 void ant_diag::_emit(const std::string& line, const bool rate_limited)
 {
-    std::lock_guard<std::mutex> lk(_out_mutex);
-    if (rate_limited and not _take_token()) {
-        _suppressed++;
-        return;
+    // Called on the recv() and TX message threads: stamp the time now, queue the
+    // line and return. The writer thread does the file / UHD-log I/O, which can block.
+    std::string now = _now_str();
+    {
+        std::lock_guard<std::mutex> lk(_q_mutex);
+        if (rate_limited and not _take_token()) {
+            _suppressed++;
+            return;
+        }
+        if (_queue.size() >= MAX_QUEUED) {
+            _dropped++;
+            return;
+        }
+        _queue.emplace_back(std::move(now), line);
     }
+    _q_cv.notify_one();
+}
+
+void ant_diag::_write(const std::string& time, const std::string& line)
+{
     if (_file) {
-        std::fprintf(_file, "%s BLDIAG %s\n", _now_str().c_str(), line.c_str());
+        std::fprintf(_file, "%s BLDIAG %s\n", time.c_str(), line.c_str());
         std::fflush(_file);
     } else {
         // WARNING, not ERROR: the eNB watchdog treats "[ERROR] [UHD]" as a radio fault.
-        UHD_LOGGER_WARNING("BLDIAG") << _now_str() << " " << line;
+        UHD_LOGGER_WARNING("BLDIAG") << time << " " << line;
     }
 }
 
@@ -487,11 +505,8 @@ void ant_diag::_sample_link(std::map<std::string, long long>& out)
     }
 }
 
-void ant_diag::_stats_loop()
+void ant_diag::_stats_line(std::map<std::string, long long>& prev, uint64_t* last)
 {
-    std::map<std::string, long long> prev;
-    _sample_link(prev);
-    uint64_t last[14] = {};
     std::atomic<uint64_t>* const ctr[14] = {&_rx_seq_gaps, &_rx_lost_pkts, &_rx_lost_samps,
         &_rx_time_jumps, &_rx_overflows, &_rx_timeouts, &_rx_bad, &_rx_align,
         &_host_stalls, &_tx_underflow, &_tx_seq_err, &_tx_late, &_tx_fc_waits,
@@ -501,56 +516,87 @@ void ant_diag::_stats_loop()
         "host_stalls", "tx_underflows", "tx_seq_errors", "tx_late", "tx_fc_waits",
         "tx_fc_timeouts"};
 
-    std::unique_lock<std::mutex> lk(_stop_mutex);
-    while (not _stop_cv.wait_for(lk,
-        std::chrono::milliseconds(static_cast<long long>(_period_s * 1000)),
-        [this] { return _stop; })) {
-        std::map<std::string, long long> cur;
-        _sample_link(cur);
+    std::map<std::string, long long> cur;
+    _sample_link(cur);
 
-        std::ostringstream ss;
-        bool trouble = false;
-        ss << "STATS period_s=" << _period_s;
-        for (int i = 0; i < 14; i++) {
-            const uint64_t v = ctr[i]->load(std::memory_order_relaxed);
-            const uint64_t d = v - last[i];
-            last[i]          = v;
-            if (d) {
-                ss << " " << names[i] << "=" << d;
-                trouble = true;
-            }
+    std::ostringstream ss;
+    bool trouble = false;
+    ss << "STATS period_s=" << _period_s;
+    for (int i = 0; i < 14; i++) {
+        const uint64_t v = ctr[i]->load(std::memory_order_relaxed);
+        const uint64_t d = v - last[i];
+        last[i]          = v;
+        if (d) {
+            ss << " " << names[i] << "=" << d;
+            trouble = true;
         }
-        ss << " recv_calls=" << _recv_calls.exchange(0)
-           << " max_outside_recv_us=" << _max_outside_us.exchange(0)
-           << " max_recv_call_us=" << _max_inside_us.exchange(0);
-        const uint64_t fcw = _max_fc_wait_us.exchange(0);
-        if (fcw)
-            ss << " max_fc_wait_us=" << fcw;
-        for (const char* k : LINK_KEYS) {
-            auto c = cur.find(k);
-            auto p = prev.find(k);
-            if (c == cur.end() or p == prev.end() or c->second < 0 or p->second < 0)
-                continue;
-            const long long d = c->second - p->second;
-            if (d) {
-                ss << " " << k << "=+" << d;
-                trouble = true;
-            }
+    }
+    ss << " recv_calls=" << _recv_calls.exchange(0)
+       << " max_outside_recv_us=" << _max_outside_us.exchange(0)
+       << " max_recv_call_us=" << _max_inside_us.exchange(0);
+    const uint64_t fcw = _max_fc_wait_us.exchange(0);
+    if (fcw)
+        ss << " max_fc_wait_us=" << fcw;
+    for (const char* k : LINK_KEYS) {
+        auto c = cur.find(k);
+        auto p = prev.find(k);
+        if (c == cur.end() or p == prev.end() or c->second < 0 or p->second < 0)
+            continue;
+        const long long d = c->second - p->second;
+        if (d) {
+            ss << " " << k << "=+" << d;
+            trouble = true;
         }
-        if (cur.count("nic_rx_packets") and prev.count("nic_rx_packets"))
-            ss << " nic_rx_pps=" << (long long)((cur["nic_rx_packets"] - prev["nic_rx_packets"]) / _period_s)
-               << " nic_tx_pps=" << (long long)((cur["nic_tx_packets"] - prev["nic_tx_packets"]) / _period_s);
-        if (cur.count("nic_speed"))
-            ss << " nic_speed=" << cur["nic_speed"];
-        ss << " sock_rx_queue_max=" << cur["sock_rx_queue_max"];
-        const uint64_t sup = _suppressed.exchange(0);
-        if (sup)
-            ss << " suppressed_lines=" << sup;
-        ss << (trouble ? " status=ERRORS" : " status=clean");
-        prev.swap(cur);
+    }
+    if (cur.count("nic_rx_packets") and prev.count("nic_rx_packets"))
+        ss << " nic_rx_pps=" << (long long)((cur["nic_rx_packets"] - prev["nic_rx_packets"]) / _period_s)
+           << " nic_tx_pps=" << (long long)((cur["nic_tx_packets"] - prev["nic_tx_packets"]) / _period_s);
+    if (cur.count("nic_speed"))
+        ss << " nic_speed=" << cur["nic_speed"];
+    ss << " sock_rx_queue_max=" << cur["sock_rx_queue_max"];
+    const uint64_t sup = _suppressed.exchange(0);
+    if (sup)
+        ss << " suppressed_lines=" << sup;
+    const uint64_t drp = _dropped.exchange(0);
+    if (drp)
+        ss << " dropped_lines=" << drp;
+    ss << (trouble ? " status=ERRORS" : " status=clean");
+    prev.swap(cur);
+    _write(_now_str(), ss.str());
+}
 
+// The only thread that writes output: drains queued event lines as they come
+// and adds a STATS line every period.
+void ant_diag::_writer_loop()
+{
+    typedef std::chrono::steady_clock clk;
+    const auto period = std::chrono::duration_cast<clk::duration>(
+        std::chrono::duration<double>(_period_s));
+    std::map<std::string, long long> prev;
+    _sample_link(prev);
+    uint64_t last[14] = {};
+    auto next_stats = clk::now() + period;
+
+    std::deque<std::pair<std::string, std::string>> batch;
+    std::unique_lock<std::mutex> lk(_q_mutex);
+    while (true) {
+        _q_cv.wait_until(lk, next_stats, [this] { return _stop or not _queue.empty(); });
+        batch.swap(_queue);
+        const bool stop = _stop;
         lk.unlock();
-        _emit(ss.str(), false);
+
+        for (const auto& l : batch)
+            _write(l.first, l.second);
+        batch.clear();
+        if (stop)
+            return;
+        const auto now = clk::now();
+        if (now >= next_stats) {
+            _stats_line(prev, last);
+            next_stats += period;
+            if (next_stats <= now)
+                next_stats = now + period;
+        }
         lk.lock();
     }
 }

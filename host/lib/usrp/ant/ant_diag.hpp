@@ -37,6 +37,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -103,9 +104,12 @@ public:
 private:
     ant_diag(const uhd::device_addr_t& args, const std::string& radio_addr);
 
+    //! Queue a line for the writer thread; never blocks on I/O.
     void _emit(const std::string& line, const bool rate_limited);
+    void _write(const std::string& time, const std::string& line);
     bool _take_token();
-    void _stats_loop();
+    void _stats_line(std::map<std::string, long long>& prev, uint64_t* last);
+    void _writer_loop();
     void _sample_link(std::map<std::string, long long>& out);
     static std::string _now_str();
     static std::string _detect_iface(const std::string& radio_addr);
@@ -119,10 +123,16 @@ private:
     uint64_t _fc_wait_us;
     double _max_lps;
 
-    std::mutex _out_mutex;
+    // Lines waiting for the writer thread, and its stop flag. Streaming
+    // threads only hold _q_mutex to push a string.
+    static constexpr size_t MAX_QUEUED = 4096;
+    std::mutex _q_mutex;
+    std::condition_variable _q_cv;
+    std::deque<std::pair<std::string, std::string>> _queue; // time, line
+    bool _stop = false;
     double _tokens = 0;
     std::chrono::steady_clock::time_point _token_time;
-    std::atomic<uint64_t> _suppressed{0};
+    std::atomic<uint64_t> _suppressed{0}, _dropped{0};
 
     // counters (deltas reported every period)
     std::atomic<uint64_t> _rx_seq_gaps{0}, _rx_lost_pkts{0}, _rx_lost_samps{0},
@@ -133,9 +143,6 @@ private:
         _recv_calls{0};
     std::atomic<double> _rx_rate{0.0};
 
-    std::mutex _stop_mutex;
-    std::condition_variable _stop_cv;
-    bool _stop = false;
     std::thread _thread;
 };
 

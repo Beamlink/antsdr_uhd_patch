@@ -20,6 +20,7 @@
 #include <uhd/utils/tasks.hpp>
 #include <boost/dynamic_bitset.hpp>
 #include <boost/format.hpp>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <iostream>
@@ -267,6 +268,9 @@ public:
             if (_props[i].issue_stream_cmd)
                 _props[i].issue_stream_cmd(stream_cmd);
         }
+        // A deliberate stream boundary: the next packet's timestamp is not expected
+        // to follow the last one. May run on another thread than recv().
+        _diag_new_stream.store(true, std::memory_order_relaxed);
     }
 
     /*******************************************************************
@@ -415,6 +419,7 @@ private:
     uint64_t _diag_max_outside_us = 0;
     uint64_t _diag_max_inside_us  = 0;
     uint64_t _diag_calls          = 0;
+    std::atomic<bool> _diag_new_stream{false}; //!< set by issue_stream_cmd()
 
     UHD_INLINE void _diag_emit(rx_diag_event_t& ev, const size_t index)
     {
@@ -437,6 +442,11 @@ private:
     UHD_INLINE void _diag_check_data_packet(
         const size_t index, const vrt::if_packet_info_t& ifpi, const size_t seq_mask)
     {
+        if (_diag_new_stream.load(std::memory_order_relaxed)
+            and _diag_new_stream.exchange(false, std::memory_order_relaxed)) {
+            for (auto& q : _props)
+                q.diag_last_valid = false;
+        }
         xport_chan_props_type& p = _props[index];
         const size_t expected_seq = p.packet_count;
         const size_t nsamps =
@@ -469,6 +479,9 @@ private:
             p.diag_last_tsf    = ifpi.tsf;
             p.diag_last_nsamps = nsamps;
         }
+        // After an end of burst the next burst may start at any time.
+        if (ifpi.eob)
+            p.diag_last_valid = false;
     }
 
     UHD_INLINE void _diag_simple(const rx_diag_event_t::kind_t kind,
